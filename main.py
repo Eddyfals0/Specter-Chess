@@ -256,8 +256,9 @@ class ChessAssistantApp:
                 self._noise_streak = max(0, self._noise_streak - 1)
 
             if len(changed_squares) >= 2:
-                # Confirmar tras pequeña espera (animación)
-                time.sleep(0.25)
+                # Confirmar tras espera: más larga si parece enroque (4+ casillas)
+                confirm_delay = 0.45 if len(changed_squares) >= 4 else 0.25
+                time.sleep(confirm_delay)
                 confirm_frame = self.vision.capture_board()
                 if not self.vision.is_board_visible(confirm_frame):
                     continue
@@ -270,13 +271,30 @@ class ChessAssistantApp:
                 print(f"Cambios confirmados en: {changed_squares}")
                 best_match_move, best_move_obj = self._match_legal_move(changed_squares)
 
+                # Retry: si hay ≥3 cambios pero no hay match, la animación puede
+                # estar a medio terminar (típico del enroque). Esperar y re-intentar.
+                if best_match_move is None and len(changed_squares) >= 3:
+                    print("[Retry] No match con ≥3 cambios. Esperando animación...")
+                    time.sleep(0.40)
+                    retry_frame = self.vision.capture_board()
+                    if self.vision.is_board_visible(retry_frame):
+                        changed_squares = self.vision.detect_changes(last_frame, retry_frame)
+                        if len(changed_squares) >= 2:
+                            print(f"[Retry] Cambios tras espera: {changed_squares}")
+                            best_match_move, best_move_obj = self._match_legal_move(
+                                changed_squares)
+                            if best_match_move:
+                                confirm_frame = retry_frame
+
                 if best_match_move:
                     san_move = self.engine.board.san(best_move_obj)
+                    is_castle = self.engine.board.is_castling(best_move_obj)
                     self.engine.push_move(best_match_move)
                     last_frame = confirm_frame
                     move_played = True
                     self._unmatched_streak = 0
-                    print(f"Jugada deducida: {best_match_move} ({san_move})")
+                    castle_tag = " [ENROQUE]" if is_castle else ""
+                    print(f"Jugada deducida: {best_match_move} ({san_move}){castle_tag}")
 
                     self.ui.after(0, self.ui.add_move_to_history, san_move)
                     self.ui.after(0, self.ui.update_internal_board, self.engine.board)
@@ -505,34 +523,94 @@ class ChessAssistantApp:
         self.ui.after(0, self.ui.update_internal_board, self.engine.board)
 
     # ------------------------------------------------------------------
+    def _get_expected_squares(self, move):
+        """Devuelve el conjunto de casillas que deberían cambiar para este movimiento."""
+        move_str = move.uci()
+        source_sq = move_str[:2]
+        target_sq = move_str[2:4]
+        expected = {source_sq, target_sq}
+
+        if self.engine.board.is_castling(move):
+            # Enroque: el rey y la torre se mueven → 4 casillas cambian
+            king_file = chess.square_file(move.from_square)
+            king_rank = chess.square_rank(move.from_square)
+            to_file = chess.square_file(move.to_square)
+            rank_ch = str(king_rank + 1)  # 1-indexed
+
+            if to_file > king_file:  # Enroque corto (kingside)
+                rook_from = f"h{rank_ch}"
+                rook_to = f"f{rank_ch}"
+            else:  # Enroque largo (queenside)
+                rook_from = f"a{rank_ch}"
+                rook_to = f"d{rank_ch}"
+            expected |= {rook_from, rook_to}
+
+        if self.engine.board.is_en_passant(move):
+            # En passant: la casilla del peón capturado también cambia
+            ep_sq = self.engine.board.ep_square
+            if ep_sq is not None:
+                # El peón capturado está en la fila del peón que captura,
+                # columna del peón capturado (columna destino)
+                cap_rank = chess.square_rank(move.from_square)
+                cap_file = chess.square_file(move.to_square)
+                cap_sq = chess.square(cap_file, cap_rank)
+                expected.add(chess.square_name(cap_sq))
+
+        return expected
+
     def _match_legal_move(self, changed_squares):
+        """Encuentra la jugada legal que mejor explica las casillas cambiadas.
+
+        Usa un sistema de puntuación:
+        - score = casillas_esperadas_cubiertas / total_casillas_esperadas
+        - Bonus si TODAS las esperadas están cubiertas
+        - En caso de empate, prefiere enroques si hay 4+ cambios
+        """
         legal_moves = list(self.engine.board.legal_moves)
+        changed_set = set(changed_squares)
+        num_changes = len(changed_set)
+
+        candidates = []
         for move in legal_moves:
             move_str = move.uci()
             source_sq = move_str[:2]
             target_sq = move_str[2:4]
-            expected = {source_sq, target_sq}
 
-            if self.engine.board.is_castling(move):
-                if move_str == 'e1g1':
-                    expected |= {'h1', 'f1'}
-                elif move_str == 'e1c1':
-                    expected |= {'a1', 'd1'}
-                elif move_str == 'e8g8':
-                    expected |= {'h8', 'f8'}
-                elif move_str == 'e8c8':
-                    expected |= {'a8', 'd8'}
+            # Filtro rápido: source y target deben estar entre los cambios
+            if source_sq not in changed_set or target_sq not in changed_set:
+                continue
 
-            changed_set = set(changed_squares)
-            if source_sq in changed_set and target_sq in changed_set:
-                # Preferir movimientos donde TODAS las casillas esperadas estén cubiertas
-                if expected.issubset(changed_set):
-                    return move_str, move
-        # Segundo paso: aceptar match parcial (source+target solamente)
-        for move in legal_moves:
-            move_str = move.uci()
-            if move_str[:2] in changed_squares and move_str[2:4] in changed_squares:
-                return move_str, move
+            expected = self._get_expected_squares(move)
+            covered = expected & changed_set
+            coverage = len(covered) / len(expected)  # 0.0 a 1.0
+            is_castle = self.engine.board.is_castling(move)
+            is_full = expected.issubset(changed_set)
+
+            # Puntuación: cobertura base + bonus por match completo
+            score = coverage
+            if is_full:
+                score += 1.0  # Bonus fuerte por cobertura completa
+            # Bonus para enroque si hay muchas casillas cambiadas
+            if is_castle and num_changes >= 3:
+                score += 0.5
+
+            if is_castle:
+                print(f"  [Enroque candidato] {move_str} esperadas={expected} "
+                      f"cubiertas={covered} score={score:.2f}")
+
+            candidates.append((score, len(expected), move_str, move))
+
+        if not candidates:
+            return None, None
+
+        # Ordenar: mayor score primero; en empate, más casillas esperadas primero
+        candidates.sort(key=lambda c: (-c[0], -c[1]))
+        best_score, _, best_move_str, best_move = candidates[0]
+
+        # Requiere al menos cobertura de source+target (score ≥ 0.5 para mov normal)
+        if best_score >= 0.5:
+            return best_move_str, best_move
+
         return None, None
 
     def _send_overlay_to_ui(self, frame, square_info, changed_squares, board_visible):
